@@ -1,0 +1,291 @@
+(define-constant CONTRACT-OWNER tx-sender)
+(define-constant ERR-UNAUTHORIZED (err u100))
+(define-constant ERR-NOT-FOUND (err u101))
+(define-constant ERR-INVALID-PRICE (err u102))
+(define-constant ERR-ORACLE-NOT-FOUND (err u103))
+(define-constant ERR-ORACLE-ALREADY-EXISTS (err u104))
+(define-constant ERR-STALE-PRICE (err u105))
+(define-constant ERR-INVALID-SYMBOL (err u106))
+
+(define-data-var contract-admin principal CONTRACT-OWNER)
+(define-data-var price-validity-period uint u3600)
+
+(define-map token-prices
+    { symbol: (string-ascii 10) }
+    {
+        price: uint,
+        timestamp: uint,
+        oracle: principal,
+    }
+)
+
+(define-map authorized-oracles
+    { oracle: principal }
+    {
+        is-active: bool,
+        added-at: uint,
+    }
+)
+
+(define-map oracle-stats
+    { oracle: principal }
+    {
+        updates-count: uint,
+        last-update: uint,
+    }
+)
+
+(define-map token-metadata
+    { symbol: (string-ascii 10) }
+    {
+        name: (string-ascii 50),
+        decimals: uint,
+        is-active: bool,
+    }
+)
+
+(define-read-only (get-contract-admin)
+    (var-get contract-admin)
+)
+
+(define-read-only (get-price-validity-period)
+    (var-get price-validity-period)
+)
+
+(define-read-only (get-token-price (symbol (string-ascii 10)))
+    (map-get? token-prices { symbol: symbol })
+)
+
+(define-read-only (get-latest-price (symbol (string-ascii 10)))
+    (match (map-get? token-prices { symbol: symbol })
+        price-data (some (get price price-data))
+        none
+    )
+)
+
+(define-read-only (get-price-with-timestamp (symbol (string-ascii 10)))
+    (match (map-get? token-prices { symbol: symbol })
+        price-data (some {
+            price: (get price price-data),
+            timestamp: (get timestamp price-data),
+        })
+        none
+    )
+)
+
+(define-read-only (is-price-fresh (symbol (string-ascii 10)))
+    (match (map-get? token-prices { symbol: symbol })
+        price-data (let (
+                (current-time stacks-block-height)
+                (price-time (get timestamp price-data))
+                (validity-period (var-get price-validity-period))
+            )
+            (< (- current-time price-time) validity-period)
+        )
+        false
+    )
+)
+
+(define-read-only (get-oracle-info (oracle principal))
+    (map-get? authorized-oracles { oracle: oracle })
+)
+
+(define-read-only (is-authorized-oracle (oracle principal))
+    (match (map-get? authorized-oracles { oracle: oracle })
+        oracle-data (get is-active oracle-data)
+        false
+    )
+)
+
+(define-read-only (get-oracle-stats (oracle principal))
+    (map-get? oracle-stats { oracle: oracle })
+)
+
+(define-read-only (get-token-metadata (symbol (string-ascii 10)))
+    (map-get? token-metadata { symbol: symbol })
+)
+
+(define-read-only (get-multiple-prices (symbols (list 10 (string-ascii 10))))
+    (map get-latest-price symbols)
+)
+
+(define-private (is-valid-price (price uint))
+    (> price u0)
+)
+
+(define-private (is-valid-symbol (symbol (string-ascii 10)))
+    (> (len symbol) u0)
+)
+
+(define-public (set-admin (new-admin principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (var-set contract-admin new-admin)
+        (ok true)
+    )
+)
+
+(define-public (set-price-validity-period (new-period uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (var-set price-validity-period new-period)
+        (ok true)
+    )
+)
+
+(define-public (add-oracle (oracle principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (asserts! (is-none (map-get? authorized-oracles { oracle: oracle }))
+            ERR-ORACLE-ALREADY-EXISTS
+        )
+        (map-set authorized-oracles { oracle: oracle } {
+            is-active: true,
+            added-at: stacks-block-height,
+        })
+        (ok true)
+    )
+)
+
+(define-public (remove-oracle (oracle principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (asserts! (is-some (map-get? authorized-oracles { oracle: oracle }))
+            ERR-ORACLE-NOT-FOUND
+        )
+        (map-set authorized-oracles { oracle: oracle } {
+            is-active: false,
+            added-at: stacks-block-height,
+        })
+        (ok true)
+    )
+)
+
+(define-public (add-token
+        (symbol (string-ascii 10))
+        (name (string-ascii 50))
+        (decimals uint)
+    )
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (asserts! (is-valid-symbol symbol) ERR-INVALID-SYMBOL)
+        (map-set token-metadata { symbol: symbol } {
+            name: name,
+            decimals: decimals,
+            is-active: true,
+        })
+        (ok true)
+    )
+)
+
+(define-public (deactivate-token (symbol (string-ascii 10)))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (match (map-get? token-metadata { symbol: symbol })
+            token-data (begin
+                (map-set token-metadata { symbol: symbol }
+                    (merge token-data { is-active: false })
+                )
+                (ok true)
+            )
+            ERR-NOT-FOUND
+        )
+    )
+)
+
+(define-public (update-price
+        (symbol (string-ascii 10))
+        (price uint)
+    )
+    (let ((current-time stacks-block-height))
+        (asserts! (is-authorized-oracle tx-sender) ERR-UNAUTHORIZED)
+        (asserts! (is-valid-price price) ERR-INVALID-PRICE)
+        (asserts! (is-valid-symbol symbol) ERR-INVALID-SYMBOL)
+        (map-set token-prices { symbol: symbol } {
+            price: price,
+            timestamp: current-time,
+            oracle: tx-sender,
+        })
+        (match (map-get? oracle-stats { oracle: tx-sender })
+            existing-stats (map-set oracle-stats { oracle: tx-sender } {
+                updates-count: (+ (get updates-count existing-stats) u1),
+                last-update: current-time,
+            })
+            (map-set oracle-stats { oracle: tx-sender } {
+                updates-count: u1,
+                last-update: current-time,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-public (bulk-update-prices (price-updates (list 10 {
+    symbol: (string-ascii 10),
+    price: uint,
+})))
+    (let ((current-time stacks-block-height))
+        (asserts! (is-authorized-oracle tx-sender) ERR-UNAUTHORIZED)
+        (fold update-single-price price-updates (ok true))
+    )
+)
+
+(define-private (update-single-price
+        (price-update {
+            symbol: (string-ascii 10),
+            price: uint,
+        })
+        (prev-result (response bool uint))
+    )
+    (match prev-result
+        success (let (
+                (symbol (get symbol price-update))
+                (price (get price price-update))
+                (current-time stacks-block-height)
+            )
+            (if (and (is-valid-price price) (is-valid-symbol symbol))
+                (begin
+                    (map-set token-prices { symbol: symbol } {
+                        price: price,
+                        timestamp: current-time,
+                        oracle: tx-sender,
+                    })
+                    (ok true)
+                )
+                (err u102)
+            )
+        )
+        error-val (err error-val)
+    )
+)
+
+(define-read-only (get-price-age (symbol (string-ascii 10)))
+    (match (map-get? token-prices { symbol: symbol })
+        price-data (let (
+                (current-time stacks-block-height)
+                (price-time (get timestamp price-data))
+            )
+            (some (- current-time price-time))
+        )
+        none
+    )
+)
+
+(define-read-only (get-fresh-price (symbol (string-ascii 10)))
+    (if (is-price-fresh symbol)
+        (get-latest-price symbol)
+        none
+    )
+)
+
+(define-read-only (get-price-feed-info (symbol (string-ascii 10)))
+    (match (map-get? token-prices { symbol: symbol })
+        price-data (some {
+            price: (get price price-data),
+            timestamp: (get timestamp price-data),
+            oracle: (get oracle price-data),
+            is-fresh: (is-price-fresh symbol),
+        })
+        none
+    )
+)
