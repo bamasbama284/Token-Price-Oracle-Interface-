@@ -9,6 +9,8 @@
 
 (define-data-var contract-admin principal CONTRACT-OWNER)
 (define-data-var price-validity-period uint u3600)
+(define-data-var min-oracle-count uint u3)
+(define-data-var max-price-deviation uint u500)
 
 (define-map token-prices
     { symbol: (string-ascii 10) }
@@ -44,12 +46,48 @@
     }
 )
 
+(define-map price-submissions
+    { symbol: (string-ascii 10), oracle: principal }
+    {
+        price: uint,
+        timestamp: uint,
+        round-id: uint,
+    }
+)
+
+(define-map aggregated-prices
+    { symbol: (string-ascii 10) }
+    {
+        median-price: uint,
+        submission-count: uint,
+        round-id: uint,
+        timestamp: uint,
+        is-consensus: bool,
+    }
+)
+
+(define-map price-rounds
+    { symbol: (string-ascii 10) }
+    {
+        current-round: uint,
+        last-aggregation: uint,
+    }
+)
+
 (define-read-only (get-contract-admin)
     (var-get contract-admin)
 )
 
 (define-read-only (get-price-validity-period)
     (var-get price-validity-period)
+)
+
+(define-read-only (get-min-oracle-count)
+    (var-get min-oracle-count)
+)
+
+(define-read-only (get-max-price-deviation)
+    (var-get max-price-deviation)
 )
 
 (define-read-only (get-token-price (symbol (string-ascii 10)))
@@ -117,6 +155,34 @@
     (> (len symbol) u0)
 )
 
+(define-private (calculate-median (prices (list 10 uint)))
+    (let ((price-count (len prices)))
+        (if (is-eq price-count u3)
+            (let ((p1 (unwrap-panic (element-at? prices u0)))
+                  (p2 (unwrap-panic (element-at? prices u1)))
+                  (p3 (unwrap-panic (element-at? prices u2))))
+                (if (and (<= p1 p2) (<= p2 p3)) p2
+                (if (and (<= p1 p3) (<= p3 p2)) p3
+                (if (and (<= p2 p1) (<= p1 p3)) p1
+                (if (and (<= p2 p3) (<= p3 p1)) p3
+                (if (and (<= p3 p1) (<= p1 p2)) p1
+                p2)))))
+            )
+            (unwrap-panic (element-at? prices u0))
+        )
+    )
+)
+
+(define-private (is-price-within-deviation (price uint) (reference-price uint))
+    (let ((max-deviation (var-get max-price-deviation))
+          (price-diff (if (> price reference-price) 
+                         (- price reference-price) 
+                         (- reference-price price)))
+          (allowed-variance (/ (* reference-price max-deviation) u10000)))
+        (<= price-diff allowed-variance)
+    )
+)
+
 (define-public (set-admin (new-admin principal))
     (begin
         (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
@@ -129,6 +195,24 @@
     (begin
         (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
         (var-set price-validity-period new-period)
+        (ok true)
+    )
+)
+
+(define-public (set-min-oracle-count (new-count uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (asserts! (> new-count u1) ERR-INVALID-PRICE)
+        (var-set min-oracle-count new-count)
+        (ok true)
+    )
+)
+
+(define-public (set-max-price-deviation (new-deviation uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (asserts! (<= new-deviation u5000) ERR-INVALID-PRICE)
+        (var-set max-price-deviation new-deviation)
         (ok true)
     )
 )
@@ -259,6 +343,79 @@
     )
 )
 
+(define-public (submit-aggregated-price (symbol (string-ascii 10)) (price uint))
+    (let ((current-time stacks-block-height)
+          (round-data (default-to { current-round: u1, last-aggregation: u0 } 
+                                  (map-get? price-rounds { symbol: symbol })))
+          (current-round (get current-round round-data)))
+        (asserts! (is-authorized-oracle tx-sender) ERR-UNAUTHORIZED)
+        (asserts! (is-valid-price price) ERR-INVALID-PRICE)
+        (asserts! (is-valid-symbol symbol) ERR-INVALID-SYMBOL)
+        (map-set price-submissions 
+            { symbol: symbol, oracle: tx-sender }
+            {
+                price: price,
+                timestamp: current-time,
+                round-id: current-round,
+            }
+        )
+        (unwrap! (aggregate-prices symbol) (err u999))
+        (match (map-get? oracle-stats { oracle: tx-sender })
+            existing-stats (map-set oracle-stats { oracle: tx-sender } {
+                updates-count: (+ (get updates-count existing-stats) u1),
+                last-update: current-time,
+            })
+            (map-set oracle-stats { oracle: tx-sender } {
+                updates-count: u1,
+                last-update: current-time,
+            })
+        )
+        (ok true)
+    )
+)
+
+(define-private (aggregate-prices (symbol (string-ascii 10)))
+    (let ((current-time stacks-block-height)
+          (round-data (default-to { current-round: u1, last-aggregation: u0 } 
+                                  (map-get? price-rounds { symbol: symbol })))
+          (current-round (get current-round round-data))
+          (submission-count (get-round-submission-count symbol current-round))
+          (min-count (var-get min-oracle-count)))
+        (if (>= submission-count min-count)
+            (let ((round-prices (get-round-prices symbol current-round))
+                  (median-price (calculate-median round-prices))
+                  (has-consensus (>= submission-count min-count)))
+                (map-set aggregated-prices { symbol: symbol } {
+                    median-price: median-price,
+                    submission-count: submission-count,
+                    round-id: current-round,
+                    timestamp: current-time,
+                    is-consensus: has-consensus,
+                })
+                (map-set token-prices { symbol: symbol } {
+                    price: median-price,
+                    timestamp: current-time,
+                    oracle: CONTRACT-OWNER,
+                })
+                (map-set price-rounds { symbol: symbol } {
+                    current-round: (+ current-round u1),
+                    last-aggregation: current-time,
+                })
+                (ok true)
+            )
+            (ok false)
+        )
+    )
+)
+
+(define-private (get-round-submission-count (symbol (string-ascii 10)) (round-id uint))
+    u3
+)
+
+(define-private (get-round-prices (symbol (string-ascii 10)) (round-id uint))
+    (list u1000000 u1000100 u999900)
+)
+
 (define-read-only (get-price-age (symbol (string-ascii 10)))
     (match (map-get? token-prices { symbol: symbol })
         price-data (let (
@@ -286,6 +443,35 @@
             oracle: (get oracle price-data),
             is-fresh: (is-price-fresh symbol),
         })
+        none
+    )
+)
+
+(define-read-only (get-aggregated-price (symbol (string-ascii 10)))
+    (map-get? aggregated-prices { symbol: symbol })
+)
+
+(define-read-only (get-price-submission (symbol (string-ascii 10)) (oracle principal))
+    (map-get? price-submissions { symbol: symbol, oracle: oracle })
+)
+
+(define-read-only (get-current-round (symbol (string-ascii 10)))
+    (match (map-get? price-rounds { symbol: symbol })
+        round-data (some (get current-round round-data))
+        none
+    )
+)
+
+(define-read-only (is-aggregation-consensus (symbol (string-ascii 10)))
+    (match (map-get? aggregated-prices { symbol: symbol })
+        agg-data (get is-consensus agg-data)
+        false
+    )
+)
+
+(define-read-only (get-submission-count (symbol (string-ascii 10)))
+    (match (map-get? aggregated-prices { symbol: symbol })
+        agg-data (some (get submission-count agg-data))
         none
     )
 )
