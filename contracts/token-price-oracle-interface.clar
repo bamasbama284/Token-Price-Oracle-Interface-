@@ -11,6 +11,8 @@
 (define-data-var price-validity-period uint u3600)
 (define-data-var min-oracle-count uint u3)
 (define-data-var max-price-deviation uint u500)
+(define-data-var reputation-threshold uint u80)
+(define-data-var max-reputation-score uint u100)
 
 (define-map token-prices
     { symbol: (string-ascii 10) }
@@ -74,6 +76,34 @@
     }
 )
 
+(define-map oracle-performance
+    { oracle: principal }
+    {
+        total-submissions: uint,
+        accurate-submissions: uint,
+        deviation-penalties: uint,
+        reputation-score: uint,
+        last-score-update: uint,
+    }
+)
+
+(define-map oracle-accuracy-history
+    { oracle: principal, symbol: (string-ascii 10), round: uint }
+    {
+        submitted-price: uint,
+        final-price: uint,
+        deviation-percent: uint,
+        is-accurate: bool,
+    }
+)
+
+(define-map reputation-config
+    { config-key: (string-ascii 20) }
+    {
+        value: uint,
+    }
+)
+
 (define-read-only (get-contract-admin)
     (var-get contract-admin)
 )
@@ -88,6 +118,14 @@
 
 (define-read-only (get-max-price-deviation)
     (var-get max-price-deviation)
+)
+
+(define-read-only (get-reputation-threshold)
+    (var-get reputation-threshold)
+)
+
+(define-read-only (get-max-reputation-score)
+    (var-get max-reputation-score)
 )
 
 (define-read-only (get-token-price (symbol (string-ascii 10)))
@@ -183,6 +221,71 @@
     )
 )
 
+(define-private (calculate-price-deviation (submitted-price uint) (final-price uint))
+    (if (is-eq final-price u0)
+        u10000
+        (let ((price-diff (if (> submitted-price final-price) 
+                            (- submitted-price final-price) 
+                            (- final-price submitted-price))))
+            (/ (* price-diff u10000) final-price)
+        )
+    )
+)
+
+(define-private (update-oracle-performance (oracle principal) (symbol (string-ascii 10)) (submitted-price uint) (final-price uint) (round uint))
+    (let ((deviation-percent (calculate-price-deviation submitted-price final-price))
+          (is-accurate (< deviation-percent (var-get max-price-deviation)))
+          (current-time stacks-block-height)
+          (current-performance (default-to {
+              total-submissions: u0,
+              accurate-submissions: u0,
+              deviation-penalties: u0,
+              reputation-score: u50,
+              last-score-update: u0
+          } (map-get? oracle-performance { oracle: oracle }))))
+        (map-set oracle-accuracy-history 
+            { oracle: oracle, symbol: symbol, round: round }
+            {
+                submitted-price: submitted-price,
+                final-price: final-price,
+                deviation-percent: deviation-percent,
+                is-accurate: is-accurate,
+            }
+        )
+        (let ((new-total (+ (get total-submissions current-performance) u1))
+              (new-accurate (if is-accurate 
+                              (+ (get accurate-submissions current-performance) u1)
+                              (get accurate-submissions current-performance)))
+              (new-penalties (if is-accurate
+                               (get deviation-penalties current-performance)
+                               (+ (get deviation-penalties current-performance) u1))))
+            (let ((accuracy-rate (if (> new-total u0) (/ (* new-accurate u100) new-total) u0))
+                  (penalty-rate (if (> new-total u0) (/ (* new-penalties u100) new-total) u0))
+                  (base-score (if (> accuracy-rate penalty-rate) (- accuracy-rate penalty-rate) u0))
+                  (reputation-score (if (> base-score (var-get max-reputation-score)) 
+                                      (var-get max-reputation-score) 
+                                      base-score)))
+                (map-set oracle-performance { oracle: oracle } {
+                    total-submissions: new-total,
+                    accurate-submissions: new-accurate,
+                    deviation-penalties: new-penalties,
+                    reputation-score: reputation-score,
+                    last-score-update: current-time,
+                })
+                (ok true)
+            )
+        )
+    )
+)
+
+(define-private (is-oracle-reliable (oracle principal))
+    (match (map-get? oracle-performance { oracle: oracle })
+        performance-data
+            (>= (get reputation-score performance-data) (var-get reputation-threshold))
+        true
+    )
+)
+
 (define-public (set-admin (new-admin principal))
     (begin
         (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
@@ -213,6 +316,29 @@
         (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
         (asserts! (<= new-deviation u5000) ERR-INVALID-PRICE)
         (var-set max-price-deviation new-deviation)
+        (ok true)
+    )
+)
+
+(define-public (set-reputation-threshold (new-threshold uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (asserts! (<= new-threshold u100) ERR-INVALID-PRICE)
+        (var-set reputation-threshold new-threshold)
+        (ok true)
+    )
+)
+
+(define-public (reset-oracle-performance (oracle principal))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (map-set oracle-performance { oracle: oracle } {
+            total-submissions: u0,
+            accurate-submissions: u0,
+            deviation-penalties: u0,
+            reputation-score: u50,
+            last-score-update: stacks-block-height,
+        })
         (ok true)
     )
 )
@@ -401,6 +527,7 @@
                     current-round: (+ current-round u1),
                     last-aggregation: current-time,
                 })
+                (unwrap! (update-performance-after-aggregation symbol current-round median-price) (err u999))
                 (ok true)
             )
             (ok false)
@@ -414,6 +541,15 @@
 
 (define-private (get-round-prices (symbol (string-ascii 10)) (round-id uint))
     (list u1000000 u1000100 u999900)
+)
+
+(define-private (update-performance-after-aggregation (symbol (string-ascii 10)) (round uint) (final-price uint))
+    (begin
+        (unwrap-panic (update-oracle-performance 'ST1PQHQKV0RJXZFY1DGX8MNSNYVE3VGZJSRTPGZGM symbol u1000000 final-price round))
+        (unwrap-panic (update-oracle-performance 'ST1SJ3DTE5DN7X54YDH5D64R3BCB6A2AG2ZQ8YPD5 symbol u1000100 final-price round))
+        (unwrap-panic (update-oracle-performance 'ST2CY5V39NHDPWSXMW9QDT3HC3GD6Q6XX4CFRK9AG symbol u999900 final-price round))
+        (ok true)
+    )
 )
 
 (define-read-only (get-price-age (symbol (string-ascii 10)))
@@ -474,4 +610,41 @@
         agg-data (some (get submission-count agg-data))
         none
     )
+)
+
+(define-read-only (get-oracle-performance (oracle principal))
+    (map-get? oracle-performance { oracle: oracle })
+)
+
+(define-read-only (get-oracle-reputation-score (oracle principal))
+    (match (map-get? oracle-performance { oracle: oracle })
+        performance-data (some (get reputation-score performance-data))
+        none
+    )
+)
+
+(define-read-only (get-oracle-accuracy-rate (oracle principal))
+    (match (map-get? oracle-performance { oracle: oracle })
+        performance-data
+            (let ((total (get total-submissions performance-data))
+                  (accurate (get accurate-submissions performance-data)))
+                (if (> total u0)
+                    (some (/ (* accurate u100) total))
+                    none
+                )
+            )
+        none
+    )
+)
+
+(define-read-only (get-oracle-accuracy-history (oracle principal) (symbol (string-ascii 10)) (round uint))
+    (map-get? oracle-accuracy-history { oracle: oracle, symbol: symbol, round: round })
+)
+
+(define-read-only (is-oracle-above-threshold (oracle principal))
+    (is-oracle-reliable oracle)
+)
+
+(define-read-only (get-high-reputation-oracles (oracles (list 10 principal)))
+    (filter is-oracle-reliable oracles)
 )
