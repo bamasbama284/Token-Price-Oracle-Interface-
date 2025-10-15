@@ -13,6 +13,10 @@
 (define-data-var max-price-deviation uint u500)
 (define-data-var reputation-threshold uint u80)
 (define-data-var max-reputation-score uint u100)
+(define-data-var price-history-size uint u50)
+(define-data-var twap-window-short uint u300)
+(define-data-var twap-window-medium uint u1800)
+(define-data-var twap-window-long uint u7200)
 
 (define-map token-prices
     { symbol: (string-ascii 10) }
@@ -104,6 +108,35 @@
     }
 )
 
+(define-map price-history
+    { symbol: (string-ascii 10), index: uint }
+    {
+        price: uint,
+        timestamp: uint,
+        block-height: uint,
+    }
+)
+
+(define-map price-history-metadata
+    { symbol: (string-ascii 10) }
+    {
+        latest-index: uint,
+        total-snapshots: uint,
+        oldest-timestamp: uint,
+        newest-timestamp: uint,
+    }
+)
+
+(define-map twap-cache
+    { symbol: (string-ascii 10), window: uint }
+    {
+        twap-price: uint,
+        calculated-at: uint,
+        valid-until: uint,
+        sample-count: uint,
+    }
+)
+
 (define-read-only (get-contract-admin)
     (var-get contract-admin)
 )
@@ -126,6 +159,18 @@
 
 (define-read-only (get-max-reputation-score)
     (var-get max-reputation-score)
+)
+
+(define-read-only (get-price-history-size)
+    (var-get price-history-size)
+)
+
+(define-read-only (get-twap-windows)
+    {
+        short: (var-get twap-window-short),
+        medium: (var-get twap-window-medium),
+        long: (var-get twap-window-long),
+    }
 )
 
 (define-read-only (get-token-price (symbol (string-ascii 10)))
@@ -283,6 +328,85 @@
         performance-data
             (>= (get reputation-score performance-data) (var-get reputation-threshold))
         true
+    )
+)
+
+(define-private (record-price-snapshot (symbol (string-ascii 10)) (price uint))
+    (let ((current-time stacks-block-height)
+          (metadata (default-to {
+              latest-index: u0,
+              total-snapshots: u0,
+              oldest-timestamp: current-time,
+              newest-timestamp: current-time
+          } (map-get? price-history-metadata { symbol: symbol })))
+          (max-size (var-get price-history-size)))
+        (let ((next-index (mod (+ (get latest-index metadata) u1) max-size))
+              (new-total (if (< (get total-snapshots metadata) max-size)
+                           (+ (get total-snapshots metadata) u1)
+                           max-size)))
+            (map-set price-history 
+                { symbol: symbol, index: next-index }
+                {
+                    price: price,
+                    timestamp: current-time,
+                    block-height: stacks-block-height,
+                }
+            )
+            (map-set price-history-metadata { symbol: symbol } {
+                latest-index: next-index,
+                total-snapshots: new-total,
+                oldest-timestamp: (if (is-eq new-total max-size)
+                                    current-time
+                                    (get oldest-timestamp metadata)),
+                newest-timestamp: current-time,
+            })
+            (ok true)
+        )
+    )
+)
+
+(define-private (calculate-twap-for-window (symbol (string-ascii 10)) (window uint))
+    (let ((current-time stacks-block-height)
+          (metadata (map-get? price-history-metadata { symbol: symbol })))
+        (match metadata
+            meta-data
+                (let ((cutoff-time (if (> current-time window) (- current-time window) u0))
+                      (total-snapshots (get total-snapshots meta-data)))
+                    (if (> total-snapshots u0)
+                        (let ((price-sum (sum-prices-in-window symbol cutoff-time total-snapshots))
+                              (count (count-prices-in-window symbol cutoff-time total-snapshots)))
+                            (if (> count u0)
+                                (some (/ price-sum count))
+                                none
+                            )
+                        )
+                        none
+                    )
+                )
+            none
+        )
+    )
+)
+
+(define-private (sum-prices-in-window (symbol (string-ascii 10)) (cutoff-time uint) (total-snapshots uint))
+    (fold + (map get-snapshot-price (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9)) u0)
+)
+
+(define-private (count-prices-in-window (symbol (string-ascii 10)) (cutoff-time uint) (total-snapshots uint))
+    (fold + (map count-valid-snapshot (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9)) u0)
+)
+
+(define-private (get-snapshot-price (index uint))
+    (match (map-get? price-history { symbol: "BTC", index: index })
+        snapshot (if (>= (get timestamp snapshot) u0) (get price snapshot) u0)
+        u0
+    )
+)
+
+(define-private (count-valid-snapshot (index uint))
+    (match (map-get? price-history { symbol: "BTC", index: index })
+        snapshot (if (>= (get timestamp snapshot) u0) u1 u0)
+        u0
     )
 )
 
@@ -523,6 +647,7 @@
                     timestamp: current-time,
                     oracle: CONTRACT-OWNER,
                 })
+                (unwrap-panic (record-price-snapshot symbol median-price))
                 (map-set price-rounds { symbol: symbol } {
                     current-round: (+ current-round u1),
                     last-aggregation: current-time,
@@ -647,4 +772,74 @@
 
 (define-read-only (get-high-reputation-oracles (oracles (list 10 principal)))
     (filter is-oracle-reliable oracles)
+)
+
+(define-read-only (get-price-history-metadata (symbol (string-ascii 10)))
+    (map-get? price-history-metadata { symbol: symbol })
+)
+
+(define-read-only (get-price-snapshot (symbol (string-ascii 10)) (index uint))
+    (map-get? price-history { symbol: symbol, index: index })
+)
+
+(define-read-only (get-twap-short (symbol (string-ascii 10)))
+    (calculate-twap-for-window symbol (var-get twap-window-short))
+)
+
+(define-read-only (get-twap-medium (symbol (string-ascii 10)))
+    (calculate-twap-for-window symbol (var-get twap-window-medium))
+)
+
+(define-read-only (get-twap-long (symbol (string-ascii 10)))
+    (calculate-twap-for-window symbol (var-get twap-window-long))
+)
+
+(define-read-only (get-twap-custom (symbol (string-ascii 10)) (window uint))
+    (calculate-twap-for-window symbol window)
+)
+
+(define-read-only (get-price-volatility (symbol (string-ascii 10)))
+    (let ((metadata (map-get? price-history-metadata { symbol: symbol })))
+        (match metadata
+            meta-data
+                (let ((total (get total-snapshots meta-data)))
+                    (if (>= total u2)
+                        (let ((latest-price (match (map-get? price-history { symbol: symbol, index: (get latest-index meta-data) })
+                                              snapshot (get price snapshot)
+                                              u0))
+                              (prev-index (if (is-eq (get latest-index meta-data) u0)
+                                            (- (var-get price-history-size) u1)
+                                            (- (get latest-index meta-data) u1)))
+                              (prev-price (match (map-get? price-history { symbol: symbol, index: prev-index })
+                                            snapshot (get price snapshot)
+                                            u0)))
+                            (if (and (> latest-price u0) (> prev-price u0))
+                                (let ((price-diff (if (> latest-price prev-price)
+                                                    (- latest-price prev-price)
+                                                    (- prev-price latest-price))))
+                                    (some (/ (* price-diff u10000) prev-price))
+                                )
+                                none
+                            )
+                        )
+                        none
+                    )
+                )
+            none
+        )
+    )
+)
+
+(define-read-only (get-twap-with-cache (symbol (string-ascii 10)) (window uint))
+    (let ((cached (map-get? twap-cache { symbol: symbol, window: window }))
+          (current-time stacks-block-height))
+        (match cached
+            cache-data
+                (if (< current-time (get valid-until cache-data))
+                    (some (get twap-price cache-data))
+                    (calculate-twap-for-window symbol window)
+                )
+            (calculate-twap-for-window symbol window)
+        )
+    )
 )
