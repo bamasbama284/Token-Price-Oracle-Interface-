@@ -137,12 +137,26 @@
     }
 )
 
+(define-map token-validity-config
+    { symbol: (string-ascii 10) }
+    {
+        validity-period: uint,
+    }
+)
+
 (define-read-only (get-contract-admin)
     (var-get contract-admin)
 )
 
 (define-read-only (get-price-validity-period)
     (var-get price-validity-period)
+)
+
+(define-read-only (get-token-validity-period (symbol (string-ascii 10)))
+    (match (map-get? token-validity-config { symbol: symbol })
+        cfg (some (get validity-period cfg))
+        (some (var-get price-validity-period))
+    )
 )
 
 (define-read-only (get-min-oracle-count)
@@ -202,6 +216,21 @@
                 (validity-period (var-get price-validity-period))
             )
             (< (- current-time price-time) validity-period)
+        )
+        false
+    )
+)
+
+(define-read-only (is-price-fresh-config (symbol (string-ascii 10)))
+    (match (map-get? token-prices { symbol: symbol })
+        price-data (let (
+                (current-time stacks-block-height)
+                (price-time (get timestamp price-data))
+                (validity (match (map-get? token-validity-config { symbol: symbol })
+                            cfg (get validity-period cfg)
+                            (var-get price-validity-period)))
+            )
+            (< (- current-time price-time) validity)
         )
         false
     )
@@ -422,6 +451,15 @@
     (begin
         (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
         (var-set price-validity-period new-period)
+        (ok true)
+    )
+)
+
+(define-public (set-token-validity-period (symbol (string-ascii 10)) (period uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-admin)) ERR-UNAUTHORIZED)
+        (asserts! (> period u0) ERR-INVALID-PRICE)
+        (map-set token-validity-config { symbol: symbol } { validity-period: period })
         (ok true)
     )
 )
