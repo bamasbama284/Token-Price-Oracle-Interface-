@@ -881,3 +881,69 @@
         )
     )
 )
+
+(define-constant ERR-ALERT-INVALID-THRESHOLD (err u107))
+
+(define-map price-alerts
+    { subscriber: principal, symbol: (string-ascii 10) }
+    {
+        threshold: uint,
+        is-above: bool,
+        created-at: uint,
+    }
+)
+
+(define-public (set-price-alert (symbol (string-ascii 10)) (threshold uint) (is-above bool))
+    (begin
+        (asserts! (is-valid-symbol symbol) ERR-INVALID-SYMBOL)
+        (asserts! (> threshold u0) ERR-ALERT-INVALID-THRESHOLD)
+        (match (map-get? token-metadata { symbol: symbol })
+            token-data
+                (if (get is-active token-data)
+                    (begin
+                        (map-set price-alerts { subscriber: tx-sender, symbol: symbol } {
+                            threshold: threshold,
+                            is-above: is-above,
+                            created-at: stacks-block-height,
+                        })
+                        (ok true)
+                    )
+                    ERR-NOT-FOUND
+                )
+            ERR-NOT-FOUND
+        )
+    )
+)
+
+(define-public (remove-price-alert (symbol (string-ascii 10)))
+    (begin
+        (asserts! (is-valid-symbol symbol) ERR-INVALID-SYMBOL)
+        (map-delete price-alerts { subscriber: tx-sender, symbol: symbol })
+        (ok true)
+    )
+)
+
+(define-read-only (get-price-alert (symbol (string-ascii 10)) (subscriber principal))
+    (map-get? price-alerts { subscriber: subscriber, symbol: symbol })
+)
+
+(define-read-only (is-alert-triggered (symbol (string-ascii 10)) (subscriber principal))
+    (let ((alert (map-get? price-alerts { subscriber: subscriber, symbol: symbol })))
+        (match alert
+            alert-data
+                (match (map-get? token-prices { symbol: symbol })
+                    price-data
+                        (let ((current-price (get price price-data))
+                              (threshold (get threshold alert-data))
+                              (is-above (get is-above alert-data)))
+                            (if is-above
+                                (>= current-price threshold)
+                                (<= current-price threshold)
+                            )
+                        )
+                    false
+                )
+            false
+        )
+    )
+)
